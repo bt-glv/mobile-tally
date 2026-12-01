@@ -3,6 +3,9 @@ notas/
 *.session
 *.vim
 
+.agents/
+skills-lock.json
+
 temp-*
 environment.ts
 environment.prod.ts
