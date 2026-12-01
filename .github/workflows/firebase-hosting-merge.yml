@@ -12,6 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
       - name: Generate Angular environment files
         env:
           FIREBASE_ENV_PROD: ${{ secrets.FIREBASE_ENV_PROD }}
