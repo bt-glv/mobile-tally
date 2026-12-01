@@ -13,6 +13,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Generate Angular environment files
+        env:
+          FIREBASE_ENV_PROD: ${{ secrets.FIREBASE_ENV_PROD }}
+        run: |
+          mkdir -p src/environments
+          printf '%s\n' "$FIREBASE_ENV_PROD" > src/environments/environment.prod.ts
+          printf '%s\n' "$FIREBASE_ENV_PROD" > src/environments/environment.ts
+
       - run: npm ci && npm run build -- --configuration production
       - uses: FirebaseExtended/action-hosting-deploy@v0
         with:
