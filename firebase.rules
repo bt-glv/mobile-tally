@@ -38,6 +38,13 @@ rules_version = '2';
 //     - updatedAt: timestamp (required, recent, >= createdAt) - Last update timestamp
 //     - claimedAt: timestamp | null (required, null unless status == 'claimed') - Claim timestamp
 //
+// Collection: activeCards
+// Document ID: {storeId}_{clientId} (deterministic lock enforcing at most 1 non-claimed card per store & client)
+// Fields:
+//     - cardId: string (required, 1..128 chars) - ID of the single active (non-claimed) card in `cards`
+//     - storeId: string (required, 1..128 chars, no '_') - Owning store Auth UID
+//     - clientId: string (required, 1..128 chars, no '_') - Target client Auth UID
+//
 // Note: Firestore Security Rules only support `//` single-line comments,
 // so TSDoc-style annotations below use `//` lines instead of block comments.
 // ===============================================================
@@ -100,6 +107,55 @@ service cloud.firestore {
         }
 
         // ===============================================================
+        // Helper Functions — Active Card Lock Lookups (Atomic Batch)
+        // ===============================================================
+
+        // Checks whether an active (non-claimed) card lock currently exists for `(storeId, clientId)`.
+        // @param storeId - Store Auth UID.
+        // @param clientId - Client Auth UID.
+        // @returns `true` if `/activeCards/{storeId}_{clientId}` exists before this write.
+        function activeCardLockExists(storeId, clientId) {
+            return exists(/databases/$(database)/documents/activeCards/$(storeId + '_' + clientId));
+        }
+
+        // Checks whether an active card lock will exist after the current batch/transaction completes.
+        // @param storeId - Store Auth UID.
+        // @param clientId - Client Auth UID.
+        // @returns `true` if `/activeCards/{storeId}_{clientId}` exists after this write.
+        function activeCardLockExistsAfter(storeId, clientId) {
+            return existsAfter(/databases/$(database)/documents/activeCards/$(storeId + '_' + clientId));
+        }
+
+        // Retrieves the post-batch state of the active card lock for `(storeId, clientId)`.
+        // @param storeId - Store Auth UID.
+        // @param clientId - Client Auth UID.
+        // @returns The simulated `activeCards` document Resource after this write.
+        function getActiveCardLockAfter(storeId, clientId) {
+            return getAfter(/databases/$(database)/documents/activeCards/$(storeId + '_' + clientId));
+        }
+
+        // Checks whether a `cards/{cardId}` document exists before this write.
+        // @param cardId - Document ID in the `cards` collection.
+        // @returns `true` if `/cards/{cardId}` currently exists.
+        function cardExists(cardId) {
+            return exists(/databases/$(database)/documents/cards/$(cardId));
+        }
+
+        // Checks whether a `cards/{cardId}` document will exist after this batch completes.
+        // @param cardId - Document ID in the `cards` collection.
+        // @returns `true` if `/cards/{cardId}` exists after this write.
+        function cardExistsAfter(cardId) {
+            return existsAfter(/databases/$(database)/documents/cards/$(cardId));
+        }
+
+        // Retrieves the post-batch state of `cards/{cardId}`.
+        // @param cardId - Document ID in the `cards` collection.
+        // @returns The simulated `cards` document Resource after this write.
+        function getCardAfter(cardId) {
+            return getAfter(/databases/$(database)/documents/cards/$(cardId));
+        }
+
+        // ===============================================================
         // Helper Functions — Schema & Primitive Validators
         // ===============================================================
 
@@ -133,6 +189,14 @@ service cloud.firestore {
             return value is string
                 && value.size() >= minLen
                 && value.size() <= maxLen;
+        }
+
+        // Validates that `value` is a valid UID segment usable in composite `{storeId}_{clientId}` keys.
+        // @param value - Candidate Auth UID string.
+        // @returns `true` if `value` is a non-empty string up to 128 chars containing no `_`.
+        function isValidCompositeIdSegment(value) {
+            return isValidString(value, 1, 128)
+                && !value.matches('.*_.*');
         }
 
         // Validates that `value` is an integer within `[minVal, maxVal]`.
@@ -216,8 +280,8 @@ service cloud.firestore {
 
             return hasRequiredFields(allowedFields)
                 && hasOnlyAllowedFields(allowedFields)
-                && isValidString(data.storeId, 1, 128)
-                && isValidString(data.clientId, 1, 128)
+                && isValidCompositeIdSegment(data.storeId)
+                && isValidCompositeIdSegment(data.clientId)
                 && data.storeId != data.clientId
                 && isValidString(data.storeName, 1, 100)
                 && isValidString(data.rewardDescription, 0, 300)
@@ -238,11 +302,13 @@ service cloud.firestore {
         }
 
         // Validates initial state constraints when a store creates a new `Card` document.
-        // Cards may start with 0 points or 1 point (if stamped immediately upon creation)
-        // and can never be created directly in the `'claimed'` state.
+        // Enforces at most 1 non-claimed card per `(storeId, clientId)` by requiring that no lock
+        // currently exists in `activeCards/{storeId}_{clientId}` and that the lock is created
+        // atomically in the same batch pointing to `cardId`.
+        // @param cardId - Document ID of the card being created.
         // @param data - Incoming `request.resource.data` map.
-        // @returns `true` if the new card satisfies all creation invariants.
-        function isValidCardCreate(data) {
+        // @returns `true` if the new card and its atomic lock satisfy all creation invariants.
+        function isValidCardCreate(cardId, data) {
             let expectedStatus = data.currentPoints == data.maxPoints
                 ? 'complete'
                 : 'incomplete';
@@ -256,7 +322,10 @@ service cloud.firestore {
                 && isReasonableTimestamp(data.createdAt)
                 && isReasonableTimestamp(data.updatedAt)
                 && (data.pointHistory.size() == 0
-                    || isReasonableTimestamp(data.pointHistory[0]));
+                    || isReasonableTimestamp(data.pointHistory[0]))
+                && !activeCardLockExists(data.storeId, data.clientId)
+                && activeCardLockExistsAfter(data.storeId, data.clientId)
+                && getActiveCardLockAfter(data.storeId, data.clientId).data.cardId == cardId;
         }
 
         // Validates an atomic `+1` stamp operation (`Card.addPoint()`) on an `'incomplete'` card.
@@ -290,9 +359,11 @@ service cloud.firestore {
         }
 
         // Validates a reward claim transition (`Card.claim()`) from `'complete'` to `'claimed'`.
+        // Requires the corresponding `activeCards/{storeId}_{clientId}` lock to be deleted
+        // atomically in the same batch so the store can issue a new card in the future.
         // @param next - Incoming `request.resource.data` map.
         // @param prev - Existing `resource.data` map.
-        // @returns `true` if the update cleanly transitions a completed card to `'claimed'`.
+        // @returns `true` if the update cleanly transitions a completed card to `'claimed'` and releases the lock.
         function isValidCardClaim(next, prev) {
             return prev.status == 'complete'
                 && next.status == 'claimed'
@@ -301,6 +372,7 @@ service cloud.firestore {
                 && isReasonableTimestamp(next.claimedAt)
                 && next.updatedAt >= prev.updatedAt
                 && isReasonableTimestamp(next.updatedAt)
+                && !activeCardLockExistsAfter(prev.storeId, prev.clientId)
                 && areImmutableFieldsUnchanged([
                     'storeId',
                     'clientId',
@@ -344,6 +416,43 @@ service cloud.firestore {
                 && (isValidCardAddPoint(next, prev)
                     || isValidCardClaim(next, prev)
                     || isValidCardMetadataSync(next, prev));
+        }
+
+        // Validates the schema and atomic pairing of an `activeCards/{lockId}` document on create.
+        // Ensures the lock key matches `{storeId}_{clientId}` and points to a newly created,
+        // non-claimed card belonging to the same store and client in the same batch.
+        // @param lockId - Document ID of the lock (`{storeId}_{clientId}`).
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the lock document is valid and atomically paired with a new active card.
+        function isValidActiveCardLockCreate(lockId, data) {
+            let allowedFields = ['cardId', 'storeId', 'clientId'];
+
+            return hasRequiredFields(allowedFields)
+                && hasOnlyAllowedFields(allowedFields)
+                && isValidString(data.cardId, 1, 128)
+                && isValidCompositeIdSegment(data.storeId)
+                && isValidCompositeIdSegment(data.clientId)
+                && data.storeId != data.clientId
+                && data.storeId == request.auth.uid
+                && lockId == data.storeId + '_' + data.clientId
+                && clientExists(data.clientId)
+                && !cardExists(data.cardId)
+                && cardExistsAfter(data.cardId)
+                && getCardAfter(data.cardId).data.storeId == data.storeId
+                && getCardAfter(data.cardId).data.clientId == data.clientId
+                && getCardAfter(data.cardId).data.status != 'claimed';
+        }
+
+        // Validates that an `activeCards/{lockId}` document can only be deleted by the owning store
+        // in the same atomic batch that transitions its linked card to `'claimed'`.
+        // @param prev - Existing `resource.data` map of the lock being deleted.
+        // @returns `true` if the linked card exists after the batch with `status == 'claimed'`.
+        function isValidActiveCardLockDelete(prev) {
+            return prev.storeId == request.auth.uid
+                && cardExistsAfter(prev.cardId)
+                && getCardAfter(prev.cardId).data.storeId == prev.storeId
+                && getCardAfter(prev.cardId).data.clientId == prev.clientId
+                && getCardAfter(prev.cardId).data.status == 'claimed';
         }
 
         // ===============================================================
@@ -393,20 +502,50 @@ service cloud.firestore {
         // `cards/{cardId}`
         // - Clients may only read/query cards where `clientId == request.auth.uid`.
         // - Stores may only read/query cards where `storeId == request.auth.uid`.
-        // - Only the owning store may create cards or apply valid updates (stamp, claim, metadata sync).
+        // - Only the owning store may create a card (in a batch with `activeCards/{storeId}_{clientId}`)
+        //   when no non-claimed card lock exists for `(storeId, clientId)`.
+        // - Only the owning store may update a card (atomic `+1` stamp, `claim` releasing the lock,
+        //   or metadata-only sync on active cards).
         // - Deletion is disabled to preserve loyalty history integrity.
         match /cards/{cardId} {
             allow read: if (isClient() && resource.data.clientId == request.auth.uid)
                 || (isStore() && resource.data.storeId == request.auth.uid);
 
             allow create: if isStore()
-                && isValidCardCreate(request.resource.data);
+                && isValidCardCreate(cardId, request.resource.data);
 
             allow update: if isStore()
                 && resource.data.storeId == request.auth.uid
                 && isValidCardUpdate(request.resource.data, resource.data);
 
             allow delete: if false;
+        }
+
+        // `activeCards/{lockId}` where `lockId == {storeId}_{clientId}`
+        // - Enforces at most 1 non-claimed card per `(storeId, clientId)` pair.
+        // - `get` validates the composite `lockId` so stores/clients can safely check for
+        //   a non-existent lock via `getDoc` without hitting `PERMISSION_DENIED`.
+        // - `list` scopes queries to the requester's own `storeId` or `clientId`.
+        // - Immutable once created: only created atomically with a new `cards/{cardId}` doc
+        //   and deleted atomically when that card transitions to `'claimed'`.
+        match /activeCards/{lockId} {
+            allow get: if (isStore()
+                    && lockId.split('_').size() == 2
+                    && lockId.split('_')[0] == request.auth.uid)
+                || (isClient()
+                    && lockId.split('_').size() == 2
+                    && lockId.split('_')[1] == request.auth.uid);
+
+            allow list: if (isStore() && resource.data.storeId == request.auth.uid)
+                || (isClient() && resource.data.clientId == request.auth.uid);
+
+            allow create: if isStore()
+                && isValidActiveCardLockCreate(lockId, request.resource.data);
+
+            allow update: if false;
+
+            allow delete: if isStore()
+                && isValidActiveCardLockDelete(resource.data);
         }
 
         // Default deny catch-all for any undefined collections or subcollections.
