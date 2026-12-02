@@ -268,15 +268,14 @@ service cloud.firestore {
             let expectedStatus = next.currentPoints == prev.maxPoints
                 ? 'complete'
                 : 'incomplete';
-            let newStamp = next.pointHistory[next.pointHistory.size() - 1];
 
             return prev.status == 'incomplete'
                 && next.currentPoints == prev.currentPoints + 1
                 && next.status == expectedStatus
                 && next.claimedAt == null
                 && next.pointHistory.size() == prev.pointHistory.size() + 1
-                && isReasonableTimestamp(newStamp)
-                && next.pointHistory == prev.pointHistory.concat([newStamp])
+                && isReasonableTimestamp(next.pointHistory[next.pointHistory.size() - 1])
+                && next.pointHistory == prev.pointHistory.concat([next.pointHistory[next.pointHistory.size() - 1]])
                 && next.updatedAt >= prev.updatedAt
                 && isReasonableTimestamp(next.updatedAt)
                 && areImmutableFieldsUnchanged([
