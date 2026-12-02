@@ -1,4 +1,7 @@
 {
+  "firestore": {
+    "rules": "firebase.rules"
+  },
   "hosting": {
     "public": "www",
     "ignore": [

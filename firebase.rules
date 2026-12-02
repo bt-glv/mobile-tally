@@ -1,0 +1,418 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Firestore structures
+// (matching `src/app/model/{Client,Store,Card}.ts`):
+//
+// Collection: clients
+// Document ID: {clientId} (Firebase Auth UID of the client)
+// Fields:
+//     - name: string (required, 1..100 chars) - Client display name
+//     - email: string (required, valid email, 5..254 chars) - Client email (PII)
+//     - createdAt: timestamp (required, immutable, recent on create) - Creation timestamp
+//
+// Collection: stores
+// Document ID: {storeId} (Firebase Auth UID of the store)
+// Fields:
+//     - name: string (required, 1..100 chars) - Store display name
+//     - pointsRequired: int (required, 1..100) - Points needed to complete a card
+//     - rewardDescription: string (required, 0..300 chars) - Reward text shown on cards
+//     - createdAt: timestamp (required, immutable, recent on create) - Creation timestamp
+//
+// Collection: cards
+// Document ID: {cardId} (auto-generated Firestore ID)
+// Fields:
+//     - storeId: string (required, immutable, 1..128 chars) - Owning store Auth UID
+//     - clientId: string (required, immutable, 1..128 chars) - Target client Auth UID
+//     - storeName: string (required, 1..100 chars) - Denormalized store name
+//     - rewardDescription: string (required, 0..300 chars) - Denormalized reward description
+//     - clientName: string (required, 1..100 chars) - Denormalized client name
+//     - currentPoints: int (required, 0..maxPoints) - Current stamp count
+//     - maxPoints: int (required, immutable, 1..100) - Points required to complete the card
+//     - status: string (required, 'incomplete' | 'complete' | 'claimed') - Card lifecycle state
+//     - pointHistory: list<timestamp> (required, append-only, size == currentPoints) - Stamp timestamps
+//     - createdAt: timestamp (required, immutable, recent on create) - Creation timestamp
+//     - updatedAt: timestamp (required, recent, >= createdAt) - Last update timestamp
+//     - claimedAt: timestamp | null (required, null unless status == 'claimed') - Claim timestamp
+//
+// Note: Firestore Security Rules only support `//` single-line comments,
+// so TSDoc-style annotations below use `//` lines instead of block comments.
+// ===============================================================
+
+service cloud.firestore {
+    match /databases/{database}/documents {
+
+        // ===============================================================
+        // Helper Functions — Authentication & Role Resolution
+        // ===============================================================
+
+        // Checks whether the incoming request has a valid Firebase Auth token.
+        // @returns `true` if the requester is authenticated.
+        function isAuthenticated() {
+            return request.auth != null;
+        }
+
+        // Checks whether the authenticated user owns the resource identified by `userId`.
+        // @param userId - Document ID or UID expected to match `request.auth.uid`.
+        // @returns `true` if authenticated and `request.auth.uid == userId`.
+        function isOwner(userId) {
+            return isAuthenticated() && request.auth.uid == userId;
+        }
+
+        // Checks whether the authenticated user already has a profile in `clients`.
+        // @returns `true` if `/clients/{request.auth.uid}` exists.
+        function hasClientProfile() {
+            return isAuthenticated()
+                && exists(/databases/$(database)/documents/clients/$(request.auth.uid));
+        }
+
+        // Checks whether the authenticated user already has a profile in `stores`.
+        // @returns `true` if `/stores/{request.auth.uid}` exists.
+        function hasStoreProfile() {
+            return isAuthenticated()
+                && exists(/databases/$(database)/documents/stores/$(request.auth.uid));
+        }
+
+        // Verifies that the authenticated requester is exclusively a registered client.
+        // Enforces mutual exclusion so a store account cannot act as a client.
+        // @returns `true` if the requester exists in `clients` and not in `stores`.
+        function isClient() {
+            return hasClientProfile() && !hasStoreProfile();
+        }
+
+        // Verifies that the authenticated requester is exclusively a registered store.
+        // Enforces mutual exclusion so a client account cannot act as a store.
+        // @returns `true` if the requester exists in `stores` and not in `clients`.
+        function isStore() {
+            return hasStoreProfile() && !hasClientProfile();
+        }
+
+        // Verifies that a target `clientId` corresponds to an existing client document.
+        // @param clientId - Auth UID of the client to verify.
+        // @returns `true` if `/clients/{clientId}` exists.
+        function clientExists(clientId) {
+            return clientId is string
+                && clientId.size() > 0
+                && exists(/databases/$(database)/documents/clients/$(clientId));
+        }
+
+        // ===============================================================
+        // Helper Functions — Schema & Primitive Validators
+        // ===============================================================
+
+        // Verifies that the incoming document contains every required field.
+        // @param fields - List of required field names.
+        // @returns `true` if all listed keys are present in `request.resource.data`.
+        function hasRequiredFields(fields) {
+            return request.resource.data.keys().hasAll(fields);
+        }
+
+        // Verifies that the incoming document contains no extraneous fields.
+        // @param fields - Complete list of permitted field names.
+        // @returns `true` if `request.resource.data` only contains keys from `fields`.
+        function hasOnlyAllowedFields(fields) {
+            return request.resource.data.keys().hasOnly(fields);
+        }
+
+        // Verifies that none of the specified immutable fields were modified during an update.
+        // @param fields - List of field names that must remain unchanged.
+        // @returns `true` if none of the listed keys appear in the document diff.
+        function areImmutableFieldsUnchanged(fields) {
+            return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+        }
+
+        // Validates that `value` is a string whose length falls within `[minLen, maxLen]`.
+        // @param value - Candidate field value.
+        // @param minLen - Inclusive minimum character length.
+        // @param maxLen - Inclusive maximum character length.
+        // @returns `true` if `value` is a string within the specified bounds.
+        function isValidString(value, minLen, maxLen) {
+            return value is string
+                && value.size() >= minLen
+                && value.size() <= maxLen;
+        }
+
+        // Validates that `value` is an integer within `[minVal, maxVal]`.
+        // @param value - Candidate field value.
+        // @param minVal - Inclusive minimum integer value.
+        // @param maxVal - Inclusive maximum integer value.
+        // @returns `true` if `value` is an `int` within bounds.
+        function isValidIntRange(value, minVal, maxVal) {
+            return value is int
+                && value >= minVal
+                && value <= maxVal;
+        }
+
+        // Validates basic email format and RFC length ceiling to prevent malformed or oversized inputs.
+        // @param email - Candidate email address string.
+        // @returns `true` if `email` matches a valid email pattern and is at most 254 chars.
+        function isValidEmail(email) {
+            return isValidString(email, 5, 254)
+                && email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+        }
+
+        // Validates that a timestamp is close to `request.time` (within +/- 10 minutes),
+        // preventing backdating or future-dating while tolerating client device clock skew
+        // from `Timestamp.fromDate(new Date())`.
+        // @param value - Candidate Firestore timestamp.
+        // @returns `true` if `value` is a `timestamp` within 10 minutes of server time.
+        function isReasonableTimestamp(value) {
+            return value is timestamp
+                && value > request.time - duration.value(10, 'm')
+                && value < request.time + duration.value(10, 'm');
+        }
+
+        // ===============================================================
+        // Domain Validators (Used in BOTH create and update rules)
+        // ===============================================================
+
+        // Validates the complete schema and constraints of a `Client` document.
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the client document satisfies all schema and type rules.
+        function isValidClient(data) {
+            let allowedFields = ['name', 'email', 'createdAt'];
+            return hasRequiredFields(allowedFields)
+                && hasOnlyAllowedFields(allowedFields)
+                && isValidString(data.name, 1, 100)
+                && isValidEmail(data.email)
+                && data.createdAt is timestamp;
+        }
+
+        // Validates the complete schema and constraints of a `Store` document.
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the store document satisfies all schema and type rules.
+        function isValidStore(data) {
+            let allowedFields = ['name', 'pointsRequired', 'rewardDescription', 'createdAt'];
+            return hasRequiredFields(allowedFields)
+                && hasOnlyAllowedFields(allowedFields)
+                && isValidString(data.name, 1, 100)
+                && isValidIntRange(data.pointsRequired, 1, 100)
+                && isValidString(data.rewardDescription, 0, 300)
+                && data.createdAt is timestamp;
+        }
+
+        // Validates the complete schema, ranges, and internal invariants of a `Card` document.
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the card document satisfies all schema, type, and invariant checks.
+        function isValidCard(data) {
+            let allowedFields = [
+                'storeId',
+                'clientId',
+                'storeName',
+                'rewardDescription',
+                'clientName',
+                'currentPoints',
+                'maxPoints',
+                'status',
+                'pointHistory',
+                'createdAt',
+                'updatedAt',
+                'claimedAt'
+            ];
+            let validStatuses = ['incomplete', 'complete', 'claimed'];
+
+            return hasRequiredFields(allowedFields)
+                && hasOnlyAllowedFields(allowedFields)
+                && isValidString(data.storeId, 1, 128)
+                && isValidString(data.clientId, 1, 128)
+                && data.storeId != data.clientId
+                && isValidString(data.storeName, 1, 100)
+                && isValidString(data.rewardDescription, 0, 300)
+                && isValidString(data.clientName, 1, 100)
+                && isValidIntRange(data.maxPoints, 1, 100)
+                && isValidIntRange(data.currentPoints, 0, data.maxPoints)
+                && data.status in validStatuses
+                && data.pointHistory is list
+                && data.pointHistory.size() == data.currentPoints
+                && data.pointHistory.size() <= data.maxPoints
+                && (data.pointHistory.size() == 0
+                    || data.pointHistory[data.pointHistory.size() - 1] is timestamp)
+                && data.createdAt is timestamp
+                && data.updatedAt is timestamp
+                && data.updatedAt >= data.createdAt
+                && ((data.status == 'claimed' && data.claimedAt is timestamp)
+                    || (data.status != 'claimed' && data.claimedAt == null));
+        }
+
+        // Validates initial state constraints when a store creates a new `Card` document.
+        // Cards may start with 0 points or 1 point (if stamped immediately upon creation)
+        // and can never be created directly in the `'claimed'` state.
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the new card satisfies all creation invariants.
+        function isValidCardCreate(data) {
+            let expectedStatus = data.currentPoints == data.maxPoints
+                ? 'complete'
+                : 'incomplete';
+
+            return isValidCard(data)
+                && data.storeId == request.auth.uid
+                && clientExists(data.clientId)
+                && data.currentPoints <= 1
+                && data.status == expectedStatus
+                && data.claimedAt == null
+                && isReasonableTimestamp(data.createdAt)
+                && isReasonableTimestamp(data.updatedAt)
+                && (data.pointHistory.size() == 0
+                    || isReasonableTimestamp(data.pointHistory[0]));
+        }
+
+        // Validates an atomic `+1` stamp operation (`Card.addPoint()`) on an `'incomplete'` card.
+        // Ensures `pointHistory` is strictly append-only via `concat`.
+        // @param next - Incoming `request.resource.data` map.
+        // @param prev - Existing `resource.data` map.
+        // @returns `true` if the update represents a valid single-point increment.
+        function isValidCardAddPoint(next, prev) {
+            let expectedStatus = next.currentPoints == prev.maxPoints
+                ? 'complete'
+                : 'incomplete';
+            let newStamp = next.pointHistory[next.pointHistory.size() - 1];
+
+            return prev.status == 'incomplete'
+                && next.currentPoints == prev.currentPoints + 1
+                && next.status == expectedStatus
+                && next.claimedAt == null
+                && next.pointHistory.size() == prev.pointHistory.size() + 1
+                && isReasonableTimestamp(newStamp)
+                && next.pointHistory == prev.pointHistory.concat([newStamp])
+                && next.updatedAt >= prev.updatedAt
+                && isReasonableTimestamp(next.updatedAt)
+                && areImmutableFieldsUnchanged([
+                    'storeId',
+                    'clientId',
+                    'storeName',
+                    'rewardDescription',
+                    'clientName',
+                    'maxPoints',
+                    'createdAt'
+                ]);
+        }
+
+        // Validates a reward claim transition (`Card.claim()`) from `'complete'` to `'claimed'`.
+        // @param next - Incoming `request.resource.data` map.
+        // @param prev - Existing `resource.data` map.
+        // @returns `true` if the update cleanly transitions a completed card to `'claimed'`.
+        function isValidCardClaim(next, prev) {
+            return prev.status == 'complete'
+                && next.status == 'claimed'
+                && next.currentPoints == prev.currentPoints
+                && next.pointHistory == prev.pointHistory
+                && isReasonableTimestamp(next.claimedAt)
+                && next.updatedAt >= prev.updatedAt
+                && isReasonableTimestamp(next.updatedAt)
+                && areImmutableFieldsUnchanged([
+                    'storeId',
+                    'clientId',
+                    'storeName',
+                    'rewardDescription',
+                    'clientName',
+                    'maxPoints',
+                    'createdAt'
+                ]);
+        }
+
+        // Validates a metadata-only update (e.g., syncing `storeName` or `rewardDescription`)
+        // on an active (non-claimed) card without altering points, history, or lifecycle state.
+        // @param next - Incoming `request.resource.data` map.
+        // @param prev - Existing `resource.data` map.
+        // @returns `true` if only denormalized store display fields and `updatedAt` change.
+        function isValidCardMetadataSync(next, prev) {
+            return prev.status != 'claimed'
+                && next.updatedAt >= prev.updatedAt
+                && isReasonableTimestamp(next.updatedAt)
+                && areImmutableFieldsUnchanged([
+                    'storeId',
+                    'clientId',
+                    'clientName',
+                    'currentPoints',
+                    'maxPoints',
+                    'status',
+                    'pointHistory',
+                    'createdAt',
+                    'claimedAt'
+                ]);
+        }
+
+        // Validates all permitted update paths for an existing `Card` document.
+        // @param next - Incoming `request.resource.data` map.
+        // @param prev - Existing `resource.data` map.
+        // @returns `true` if the card schema is valid and matches a legal state transition.
+        function isValidCardUpdate(next, prev) {
+            return isValidCard(next)
+                && areImmutableFieldsUnchanged(['storeId', 'clientId', 'maxPoints', 'createdAt'])
+                && (isValidCardAddPoint(next, prev)
+                    || isValidCardClaim(next, prev)
+                    || isValidCardMetadataSync(next, prev));
+        }
+
+        // ===============================================================
+        // Collection Rules
+        // ===============================================================
+
+        // `clients/{clientId}`
+        // - Contains client PII (`email`), so read access is strictly scoped to the owning client.
+        // - Stores are explicitly blocked via `!hasStoreProfile()`.
+        // - Allows the owning client's initial `getDoc` + `setDoc` bootstrap flow (`getCliente`).
+        match /clients/{clientId} {
+            allow read: if isOwner(clientId) && !hasStoreProfile();
+
+            allow create: if isOwner(clientId)
+                && !hasStoreProfile()
+                && isValidClient(request.resource.data)
+                && isReasonableTimestamp(request.resource.data.createdAt);
+
+            allow update: if isOwner(clientId)
+                && !hasStoreProfile()
+                && isValidClient(request.resource.data)
+                && areImmutableFieldsUnchanged(['createdAt']);
+
+            allow delete: if false;
+        }
+
+        // `stores/{storeId}`
+        // - Only the owning store can read, query (by its own `storeId`), create, or update its document.
+        // - Clients are explicitly blocked via `!hasClientProfile()`.
+        // - Allows the owning store's initial `getDoc` + `setDoc` bootstrap flow (`getStore`).
+        match /stores/{storeId} {
+            allow read: if isOwner(storeId) && !hasClientProfile();
+
+            allow create: if isOwner(storeId)
+                && !hasClientProfile()
+                && isValidStore(request.resource.data)
+                && isReasonableTimestamp(request.resource.data.createdAt);
+
+            allow update: if isOwner(storeId)
+                && !hasClientProfile()
+                && isValidStore(request.resource.data)
+                && areImmutableFieldsUnchanged(['createdAt']);
+
+            allow delete: if false;
+        }
+
+        // `cards/{cardId}`
+        // - Clients may only read/query cards where `clientId == request.auth.uid`.
+        // - Stores may only read/query cards where `storeId == request.auth.uid`.
+        // - Only the owning store may create cards or apply valid updates (stamp, claim, metadata sync).
+        // - Deletion is disabled to preserve loyalty history integrity.
+        match /cards/{cardId} {
+            allow read: if (isClient() && resource.data.clientId == request.auth.uid)
+                || (isStore() && resource.data.storeId == request.auth.uid);
+
+            allow create: if isStore()
+                && isValidCardCreate(request.resource.data);
+
+            allow update: if isStore()
+                && resource.data.storeId == request.auth.uid
+                && isValidCardUpdate(request.resource.data, resource.data);
+
+            allow delete: if false;
+        }
+
+        // Default deny catch-all for any undefined collections or subcollections.
+        match /{document=**} {
+            allow read, write: if false;
+        }
+    }
+}
