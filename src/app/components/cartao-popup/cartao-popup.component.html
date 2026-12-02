@@ -3,16 +3,26 @@
     <ion-icon slot="icon-only" name="close"></ion-icon>
   </ion-button>
 
-  <ion-thumbnail class="logo">
-    <img [src]="cartao.loja.logo" [alt]="'Logo ' + cartao.loja.nome" />
-  </ion-thumbnail>
+  @if (cartao(); as cartao) {
+    <ion-thumbnail class="logo">
+      <img [src]="defaultStoreLogo" [alt]="'Logo ' + cartao.storeName" />
+    </ion-thumbnail>
 
-  <h2 class="loja">{{ cartao.loja.nome }}</h2>
+    <h2 class="loja">{{ cartao.storeName }}</h2>
 
-  @if (completo) {
-    <app-qr-moldura [conteudo]="qrCupom" [tamanho]="170"></app-qr-moldura>
+    @if (cartao.rewardDescription) {
+      <p class="contagem">{{ cartao.rewardDescription }}</p>
+    }
+
+    @if (completo()) {
+      <app-qr-moldura [conteudo]="qrCupom()" [tamanho]="170"></app-qr-moldura>
+    } @else if (resgatado()) {
+      <p class="contagem">Cupom já resgatado</p>
+    } @else {
+      <p class="contagem">{{ cartao.currentPoints }}/{{ cartao.maxPoints }}</p>
+      <app-pontos-grid [pontos]="cartao.currentPoints" [meta]="cartao.maxPoints"></app-pontos-grid>
+    }
   } @else {
-    <p class="contagem">{{ cartao.pontos }}/{{ cartao.loja.meta }}</p>
-    <app-pontos-grid [pontos]="cartao.pontos" [meta]="cartao.loja.meta"></app-pontos-grid>
+    <p class="contagem">Carregando cartão...</p>
   }
 </div>

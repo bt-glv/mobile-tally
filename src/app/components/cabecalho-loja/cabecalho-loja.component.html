@@ -1,6 +1,6 @@
 @if (loja(); as loja) {
   <header>
-    <div class="banner" [style.background-image]="'url(' + loja.banner + ')'">
+    <div class="banner" [style.background-image]="'url(' + defaultBanner + ')'">
       <div class="banner-acoes">
         <app-theme-toggle surface="overlay"></app-theme-toggle>
         <ion-button class="acao-sair" fill="clear" aria-label="Sair" (click)="sair()">
@@ -11,9 +11,9 @@
 
     <div class="identidade">
       <ion-avatar>
-        <img [src]="loja.logo" [alt]="'Logo ' + loja.nome" />
+        <img [src]="defaultLogo" [alt]="'Logo ' + loja.name" />
       </ion-avatar>
-      <h1>{{ loja.nome }}</h1>
+      <h1>{{ loja.name }}</h1>
       <ion-button fill="clear" size="small" color="medium" aria-label="Editar nome da loja" (click)="editarNome()">
         <ion-icon slot="icon-only" name="pencil"></ion-icon>
       </ion-button>
