@@ -14,7 +14,9 @@
 <br>
 
 ## Firebase
+(Como o armazenamento do Firebase é configurado)[./docs/firestore-rules.md] 
 
 <br>
 
 ## Demo
+[Clique Aqui](https://mobile-tally-3d3f6.firebaseapp.com/)
