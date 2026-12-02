@@ -12,7 +12,16 @@ import {
     Unsubscribe,
     User,
 } from 'firebase/auth';
-import { doc, DocumentReference, Firestore, getDoc, getFirestore, onSnapshot, setDoc } from 'firebase/firestore';
+import {
+    doc,
+    DocumentReference,
+    Firestore,
+    getDoc,
+    getFirestore,
+    onSnapshot,
+    Query,
+    setDoc,
+} from 'firebase/firestore';
 import { Observable } from 'rxjs';
 import { environment } from '../../environments/environment';
 import { Client, clientConverter } from '../model/Client';
@@ -20,8 +29,8 @@ import { Store, storeConverter } from '../model/Store';
 
 
 /**
- * Handle returned by `syncDocument` containing reactive state, the Firestore document reference,
- * and stream lifecycle controls.
+ * Handle returned by `syncDocument` when observing a single Firestore document,
+ * containing reactive state, the document reference, and stream lifecycle controls.
  */
 export interface DocumentSync<T> {
     /** Reactive signal holding the latest converted model instance (or null if missing/loading) */
@@ -31,6 +40,21 @@ export interface DocumentSync<T> {
     /** Raw Unsubscribe handle returned by onSnapshot */
     connection: Unsubscribe;
     /** Safe cleanup method to close the stream (call in ionViewDidLeave) */
+    unsubscribe: () => void;
+}
+
+/**
+ * Handle returned by `syncDocument` when observing a Firestore `Query` or `CollectionReference`,
+ * exposing converted documents as a reactive signal array alongside stream lifecycle controls.
+ */
+export interface QuerySync<T> {
+    /** Reactive signal holding the latest array of converted model instances. */
+    data: WritableSignal<T[]>;
+    /** Firestore query or collection reference being observed. */
+    queryRef: Query<T>;
+    /** Raw unsubscribe handle returned by `onSnapshot`. */
+    connection: Unsubscribe;
+    /** Safe idempotent cleanup method to close the stream (call in `ionViewDidLeave` or `ngOnDestroy`). */
     unsubscribe: () => void;
 }
 
@@ -195,25 +219,66 @@ export class Firebase {
     }
 
     /**
-     * Subscribes to real-time updates for a Firestore document and exposes the converted value as a signal.
+     * Subscribes to real-time updates for a single Firestore document and exposes the converted value as a signal.
      *
      * @param docRef - Typed Firestore `DocumentReference` to observe.
      * @param _db - Optional Firestore instance (unused; retained for signature compatibility).
      * @returns A `DocumentSync<T>` handle with the reactive signal, document reference, and cleanup controls.
      */
+    public syncDocument<T>(docRef: DocumentReference<T>, _db?: Firestore): DocumentSync<T>;
+    /**
+     * Subscribes to real-time updates for a Firestore query or collection and exposes all matching documents as a signal array.
+     *
+     * @param queryRef - Typed Firestore `Query` or `CollectionReference` to observe.
+     * @param _db - Optional Firestore instance (unused; retained for signature compatibility).
+     * @returns A `QuerySync<T>` handle with the reactive signal array, query reference, and cleanup controls.
+     */
+    public syncDocument<T>(queryRef: Query<T>, _db?: Firestore): QuerySync<T>;
     public syncDocument<T>(
-        docRef: DocumentReference<T>,
-        _db?  : Firestore
-    ): DocumentSync<T> {
+        ref: DocumentReference<T> | Query<T>,
+        _db?: Firestore
+    ): DocumentSync<T> | QuerySync<T> {
+        if (ref.type === 'document') {
+            const data = signal<T | null>(null);
+            let closed = false;
 
-        const data = signal<T | null>(null);
+            const connection = onSnapshot(
+                ref,
+                // snapshot.data() automatically invokes your converter's fromFirestore()
+                (snapshot) => {
+                    data.set(snapshot.exists() ? snapshot.data() : null);
+                },
+                (error) => {
+                    console.error('Firestore sync error:', error);
+                }
+            );
+
+            const unsubscribe = (): void => {
+                if (!closed) {
+                    connection();
+                    closed = true;
+                }
+            };
+
+            return {
+                data,
+                docRef: ref,
+                connection,
+                unsubscribe,
+            };
+        }
+
+        const data = signal<T[]>([]);
         let closed = false;
 
         const connection = onSnapshot(
-            docRef,
-            // snapshot.data() automatically invokes your converter's fromFirestore()
-            (snapshot) => { data.set(snapshot.exists() ? snapshot.data() : null); },
-            (error)    => { console.error('Firestore sync error:', error); }
+            ref,
+            (snapshot) => {
+                data.set(snapshot.docs.map((docSnap) => docSnap.data()));
+            },
+            (error) => {
+                console.error('Firestore sync error:', error);
+            }
         );
 
         const unsubscribe = (): void => {
@@ -225,7 +290,7 @@ export class Firebase {
 
         return {
             data,
-            docRef,
+            queryRef: ref,
             connection,
             unsubscribe,
         };

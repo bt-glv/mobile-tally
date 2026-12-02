@@ -107,6 +107,6 @@ export class ClienteMenuPage implements OnInit {
      */
     private renovarQr(): void {
         const cliente = this.cliente();
-        this.qrCliente.set(cliente ? montarQrCliente(cliente.id) : '');
+        this.qrCliente.set(cliente ? montarQrCliente(cliente.id, Date.now(), cliente.nome) : '');
     }
 }
