@@ -153,7 +153,9 @@ const resultado =
 
 ## 5. Índices Compostos (`firestore.indexes.json`)
 
-Como `observeCards` e `getCards` combinam filtro de igualdade (`where('clientId', ...)` ou `where('storeId', ...)`) com ordenação (`orderBy('updatedAt', 'desc')`), o Firestore exige dois índices compostos declarados em [`firestore.indexes.json`](../firestore.indexes.json):
+Por padrão, `observeCards` e `getCards` filtram apenas por igualdade (`where('clientId', ...)` ou `where('storeId', ...)`) e ordenam os resultados por `updatedAt` descendente no cliente. Isso permite que as listas funcionem imediatamente usando os índices simples nativos do Firestore, sem depender de implantação prévia de índices compostos.
+
+Caso você opte no futuro por mover o `orderBy('updatedAt', 'desc')` para o servidor, o arquivo [`firestore.indexes.json`](../firestore.indexes.json) já deixa declarados os dois índices compostos necessários:
 
 1. `cards`: `clientId` (`ASCENDING`) + `updatedAt` (`DESCENDING`)
 2. `cards`: `storeId` (`ASCENDING`) + `updatedAt` (`DESCENDING`)
@@ -164,4 +166,4 @@ Para publicar esses índices no projeto Firebase:
 npx -y firebase-tools@latest deploy --only firestore:indexes
 ```
 
-> **Dica:** A criação de índices no Firestore pode levar alguns minutos até ficar com status *Enabled* no console. Enquanto o índice estiver sendo construído, consultas com `orderBy('updatedAt', 'desc')` retornarão erro de índice pendente.
+> **Dica:** A criação de índices no Firestore pode levar alguns minutos até ficar com status *Enabled* no console. Enquanto o índice estiver sendo construído, consultas com `orderBy('updatedAt', 'desc')` no servidor retornarão erro de índice pendente.

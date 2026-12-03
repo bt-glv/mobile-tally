@@ -7,7 +7,6 @@ import {
     getDoc,
     getDocs,
     limit,
-    orderBy,
     query,
     setDoc,
     where,
@@ -134,10 +133,10 @@ export class VendedorService {
 
     /**
      * Subscribes to real-time updates for all loyalty cards belonging to the authenticated store,
-     * ordered by most recently updated first.
+     * sorted client-side by `updatedAt` descending.
      *
-     * Uses `Firebase.syncDocument` with `where('storeId', '==', uid)` and `orderBy('updatedAt', 'desc')`
-     * to satisfy `firebase.rules` and composite index configuration.
+     * Uses `Firebase.syncDocument` with `where('storeId', '==', uid)` so Firestore's built-in
+     * single-field index suffices without requiring undeployed composite indexes.
      * Call `unsubscribe()` on the returned handle when leaving the view.
      *
      * @param storeId - Optional explicit store UID; defaults to the currently authenticated Firebase user's UID.
@@ -148,7 +147,10 @@ export class VendedorService {
         const uid = this.resolveStoreUid(storeId);
         const cardsQuery = this.buildStoreCardsQuery(uid);
 
-        return this.firebase.syncDocument(cardsQuery);
+        return this.firebase.syncDocument(
+            cardsQuery,
+            (a, b) => b.updatedAt.getTime() - a.updatedAt.getTime()
+        );
     }
 
     /**
@@ -939,8 +941,8 @@ export class VendedorService {
     }
 
     /**
-     * Builds the `firebase.rules`-compliant Firestore query matching all cards for a given store UID,
-     * ordered by `updatedAt` descending.
+     * Builds the `firebase.rules`-compliant Firestore query matching all cards for a given store UID.
+     * Uses a single equality filter so no composite Firestore index is required.
      *
      * @param storeId - Store Firebase Auth UID used in the `where('storeId', '==', storeId)` filter.
      * @returns Typed Firestore `Query<Card>` configured with `cardConverter`.
@@ -948,8 +950,7 @@ export class VendedorService {
     private buildStoreCardsQuery(storeId: string) {
         return query(
             collection(this.firebase.db, CARDS_COLLECTION).withConverter(cardConverter),
-            where('storeId', '==', storeId),
-            orderBy('updatedAt', 'desc')
+            where('storeId', '==', storeId)
         );
     }
 

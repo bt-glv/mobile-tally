@@ -64,9 +64,9 @@ export interface QuerySync<T> {
 @Injectable({ providedIn: 'root' })
 export class Firebase {
 
-    readonly app  = initializeApp(environment.firebase);
+    readonly app = initializeApp(environment.firebase);
     readonly auth = getAuth(this.app);
-    readonly db   = getFirestore(this.app);
+    readonly db = getFirestore(this.app);
 
     /** Reactive stream emitting the currently authenticated Firebase user or `null` when signed out. */
     readonly user$ = new Observable<User | null>((subscriber) => {
@@ -82,7 +82,7 @@ export class Firebase {
         const provider = new GoogleAuthProvider();
         const userCredential = await signInWithPopup(this.auth, provider);
 
-        if(userCredential.user) {
+        if (userCredential.user) {
             await this.getCliente(userCredential.user)
         }
 
@@ -165,7 +165,7 @@ export class Firebase {
 
         // Reference clients/{user.uid} with your converter attached
         const clientRef = doc(this.db, "clients", user.uid).withConverter(clientConverter);
-        const snapshot  = await getDoc(clientRef);
+        const snapshot = await getDoc(clientRef);
 
         // Returning user: return their existing Client instance
         if (snapshot.exists()) { return snapshot.data(); }
@@ -230,13 +230,13 @@ export class Firebase {
      * Subscribes to real-time updates for a Firestore query or collection and exposes all matching documents as a signal array.
      *
      * @param queryRef - Typed Firestore `Query` or `CollectionReference` to observe.
-     * @param _db - Optional Firestore instance (unused; retained for signature compatibility).
+     * @param sortFn - Optional client-side comparator to order emitted items without requiring composite indexes.
      * @returns A `QuerySync<T>` handle with the reactive signal array, query reference, and cleanup controls.
      */
-    public syncDocument<T>(queryRef: Query<T>, _db?: Firestore): QuerySync<T>;
+    public syncDocument<T>(queryRef: Query<T>, sortFn?: (a: T, b: T) => number): QuerySync<T>;
     public syncDocument<T>(
         ref: DocumentReference<T> | Query<T>,
-        _db?: Firestore
+        secondArg?: Firestore | ((a: T, b: T) => number)
     ): DocumentSync<T> | QuerySync<T> {
         if (ref.type === 'document') {
             const data = signal<T | null>(null);
@@ -270,11 +270,13 @@ export class Firebase {
 
         const data = signal<T[]>([]);
         let closed = false;
+        const sortFn = typeof secondArg === 'function' ? secondArg : undefined;
 
         const connection = onSnapshot(
             ref,
             (snapshot) => {
-                data.set(snapshot.docs.map((docSnap) => docSnap.data()));
+                const items = snapshot.docs.map((docSnap) => docSnap.data());
+                data.set(sortFn ? items.sort(sortFn) : items);
             },
             (error) => {
                 console.error('Firestore sync error:', error);
