@@ -1,0 +1,556 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Firestore structures
+// (matching `src/app/model/{Client,Store,Card}.ts`):
+//
+// Collection: clients
+// Document ID: {clientId} (Firebase Auth UID of the client)
+// Fields:
+//     - name: string (required, 1..100 chars) - Client display name
+//     - email: string (required, valid email, 5..254 chars) - Client email (PII)
+//     - createdAt: timestamp (required, immutable, recent on create) - Creation timestamp
+//
+// Collection: stores
+// Document ID: {storeId} (Firebase Auth UID of the store)
+// Fields:
+//     - name: string (required, 1..100 chars) - Store display name
+//     - pointsRequired: int (required, 1..100) - Points needed to complete a card
+//     - rewardDescription: string (required, 0..300 chars) - Reward text shown on cards
+//     - createdAt: timestamp (required, immutable, recent on create) - Creation timestamp
+//
+// Collection: cards
+// Document ID: {cardId} (auto-generated Firestore ID)
+// Fields:
+//     - storeId: string (required, immutable, 1..128 chars) - Owning store Auth UID
+//     - clientId: string (required, immutable, 1..128 chars) - Target client Auth UID
+//     - storeName: string (required, 1..100 chars) - Denormalized store name
+//     - rewardDescription: string (required, 0..300 chars) - Denormalized reward description
+//     - clientName: string (required, 1..100 chars) - Denormalized client name
+//     - currentPoints: int (required, 0..maxPoints) - Current stamp count
+//     - maxPoints: int (required, immutable, 1..100) - Points required to complete the card
+//     - status: string (required, 'incomplete' | 'complete' | 'claimed') - Card lifecycle state
+//     - pointHistory: list<timestamp> (required, append-only, size == currentPoints) - Stamp timestamps
+//     - createdAt: timestamp (required, immutable, recent on create) - Creation timestamp
+//     - updatedAt: timestamp (required, recent, >= createdAt) - Last update timestamp
+//     - claimedAt: timestamp | null (required, null unless status == 'claimed') - Claim timestamp
+//
+// Collection: activeCards
+// Document ID: {storeId}_{clientId} (deterministic lock enforcing at most 1 non-claimed card per store & client)
+// Fields:
+//     - cardId: string (required, 1..128 chars) - ID of the single active (non-claimed) card in `cards`
+//     - storeId: string (required, 1..128 chars, no '_') - Owning store Auth UID
+//     - clientId: string (required, 1..128 chars, no '_') - Target client Auth UID
+//
+// Note: Firestore Security Rules only support `//` single-line comments,
+// so TSDoc-style annotations below use `//` lines instead of block comments.
+// ===============================================================
+
+service cloud.firestore {
+    match /databases/{database}/documents {
+
+        // ===============================================================
+        // Helper Functions — Authentication & Role Resolution
+        // ===============================================================
+
+        // Checks whether the incoming request has a valid Firebase Auth token.
+        // @returns `true` if the requester is authenticated.
+        function isAuthenticated() {
+            return request.auth != null;
+        }
+
+        // Checks whether the authenticated user owns the resource identified by `userId`.
+        // @param userId - Document ID or UID expected to match `request.auth.uid`.
+        // @returns `true` if authenticated and `request.auth.uid == userId`.
+        function isOwner(userId) {
+            return isAuthenticated() && request.auth.uid == userId;
+        }
+
+        // Checks whether the authenticated user already has a profile in `clients`.
+        // @returns `true` if `/clients/{request.auth.uid}` exists.
+        function hasClientProfile() {
+            return isAuthenticated()
+                && exists(/databases/$(database)/documents/clients/$(request.auth.uid));
+        }
+
+        // Checks whether the authenticated user already has a profile in `stores`.
+        // @returns `true` if `/stores/{request.auth.uid}` exists.
+        function hasStoreProfile() {
+            return isAuthenticated()
+                && exists(/databases/$(database)/documents/stores/$(request.auth.uid));
+        }
+
+        // Verifies that the authenticated requester is exclusively a registered client.
+        // Enforces mutual exclusion so a store account cannot act as a client.
+        // @returns `true` if the requester exists in `clients` and not in `stores`.
+        function isClient() {
+            return hasClientProfile() && !hasStoreProfile();
+        }
+
+        // Verifies that the authenticated requester is exclusively a registered store.
+        // Enforces mutual exclusion so a client account cannot act as a store.
+        // @returns `true` if the requester exists in `stores` and not in `clients`.
+        function isStore() {
+            return hasStoreProfile() && !hasClientProfile();
+        }
+
+        // Verifies that a target `clientId` corresponds to an existing client document.
+        // @param clientId - Auth UID of the client to verify.
+        // @returns `true` if `/clients/{clientId}` exists.
+        function clientExists(clientId) {
+            return clientId is string
+                && clientId.size() > 0
+                && exists(/databases/$(database)/documents/clients/$(clientId));
+        }
+
+        // ===============================================================
+        // Helper Functions — Active Card Lock Lookups (Atomic Batch)
+        // ===============================================================
+
+        // Checks whether an active (non-claimed) card lock currently exists for `(storeId, clientId)`.
+        // @param storeId - Store Auth UID.
+        // @param clientId - Client Auth UID.
+        // @returns `true` if `/activeCards/{storeId}_{clientId}` exists before this write.
+        function activeCardLockExists(storeId, clientId) {
+            return exists(/databases/$(database)/documents/activeCards/$(storeId + '_' + clientId));
+        }
+
+        // Checks whether an active card lock will exist after the current batch/transaction completes.
+        // @param storeId - Store Auth UID.
+        // @param clientId - Client Auth UID.
+        // @returns `true` if `/activeCards/{storeId}_{clientId}` exists after this write.
+        function activeCardLockExistsAfter(storeId, clientId) {
+            return existsAfter(/databases/$(database)/documents/activeCards/$(storeId + '_' + clientId));
+        }
+
+        // Retrieves the post-batch state of the active card lock for `(storeId, clientId)`.
+        // @param storeId - Store Auth UID.
+        // @param clientId - Client Auth UID.
+        // @returns The simulated `activeCards` document Resource after this write.
+        function getActiveCardLockAfter(storeId, clientId) {
+            return getAfter(/databases/$(database)/documents/activeCards/$(storeId + '_' + clientId));
+        }
+
+        // Checks whether a `cards/{cardId}` document exists before this write.
+        // @param cardId - Document ID in the `cards` collection.
+        // @returns `true` if `/cards/{cardId}` currently exists.
+        function cardExists(cardId) {
+            return exists(/databases/$(database)/documents/cards/$(cardId));
+        }
+
+        // Checks whether a `cards/{cardId}` document will exist after this batch completes.
+        // @param cardId - Document ID in the `cards` collection.
+        // @returns `true` if `/cards/{cardId}` exists after this write.
+        function cardExistsAfter(cardId) {
+            return existsAfter(/databases/$(database)/documents/cards/$(cardId));
+        }
+
+        // Retrieves the post-batch state of `cards/{cardId}`.
+        // @param cardId - Document ID in the `cards` collection.
+        // @returns The simulated `cards` document Resource after this write.
+        function getCardAfter(cardId) {
+            return getAfter(/databases/$(database)/documents/cards/$(cardId));
+        }
+
+        // ===============================================================
+        // Helper Functions — Schema & Primitive Validators
+        // ===============================================================
+
+        // Verifies that the incoming document contains every required field.
+        // @param fields - List of required field names.
+        // @returns `true` if all listed keys are present in `request.resource.data`.
+        function hasRequiredFields(fields) {
+            return request.resource.data.keys().hasAll(fields);
+        }
+
+        // Verifies that the incoming document contains no extraneous fields.
+        // @param fields - Complete list of permitted field names.
+        // @returns `true` if `request.resource.data` only contains keys from `fields`.
+        function hasOnlyAllowedFields(fields) {
+            return request.resource.data.keys().hasOnly(fields);
+        }
+
+        // Verifies that none of the specified immutable fields were modified during an update.
+        // @param fields - List of field names that must remain unchanged.
+        // @returns `true` if none of the listed keys appear in the document diff.
+        function areImmutableFieldsUnchanged(fields) {
+            return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+        }
+
+        // Validates that `value` is a string whose length falls within `[minLen, maxLen]`.
+        // @param value - Candidate field value.
+        // @param minLen - Inclusive minimum character length.
+        // @param maxLen - Inclusive maximum character length.
+        // @returns `true` if `value` is a string within the specified bounds.
+        function isValidString(value, minLen, maxLen) {
+            return value is string
+                && value.size() >= minLen
+                && value.size() <= maxLen;
+        }
+
+        // Validates that `value` is a valid UID segment usable in composite `{storeId}_{clientId}` keys.
+        // @param value - Candidate Auth UID string.
+        // @returns `true` if `value` is a non-empty string up to 128 chars containing no `_`.
+        function isValidCompositeIdSegment(value) {
+            return isValidString(value, 1, 128)
+                && !value.matches('.*_.*');
+        }
+
+        // Validates that `value` is an integer within `[minVal, maxVal]`.
+        // @param value - Candidate field value.
+        // @param minVal - Inclusive minimum integer value.
+        // @param maxVal - Inclusive maximum integer value.
+        // @returns `true` if `value` is an `int` within bounds.
+        function isValidIntRange(value, minVal, maxVal) {
+            return value is int
+                && value >= minVal
+                && value <= maxVal;
+        }
+
+        // Validates basic email format and RFC length ceiling to prevent malformed or oversized inputs.
+        // @param email - Candidate email address string.
+        // @returns `true` if `email` matches a valid email pattern and is at most 254 chars.
+        function isValidEmail(email) {
+            return isValidString(email, 5, 254)
+                && email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+        }
+
+        // Validates that a timestamp is close to `request.time` (within +/- 10 minutes),
+        // preventing backdating or future-dating while tolerating client device clock skew
+        // from `Timestamp.fromDate(new Date())`.
+        // @param value - Candidate Firestore timestamp.
+        // @returns `true` if `value` is a `timestamp` within 10 minutes of server time.
+        function isReasonableTimestamp(value) {
+            return value is timestamp
+                && value > request.time - duration.value(10, 'm')
+                && value < request.time + duration.value(10, 'm');
+        }
+
+        // ===============================================================
+        // Domain Validators (Used in BOTH create and update rules)
+        // ===============================================================
+
+        // Validates the complete schema and constraints of a `Client` document.
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the client document satisfies all schema and type rules.
+        function isValidClient(data) {
+            let allowedFields = ['name', 'email', 'createdAt'];
+            return hasRequiredFields(allowedFields)
+                && hasOnlyAllowedFields(allowedFields)
+                && isValidString(data.name, 1, 100)
+                && isValidEmail(data.email)
+                && data.createdAt is timestamp;
+        }
+
+        // Validates the complete schema and constraints of a `Store` document.
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the store document satisfies all schema and type rules.
+        function isValidStore(data) {
+            let allowedFields = ['name', 'pointsRequired', 'rewardDescription', 'createdAt'];
+            return hasRequiredFields(allowedFields)
+                && hasOnlyAllowedFields(allowedFields)
+                && isValidString(data.name, 1, 100)
+                && isValidIntRange(data.pointsRequired, 1, 100)
+                && isValidString(data.rewardDescription, 0, 300)
+                && data.createdAt is timestamp;
+        }
+
+        // Validates the complete schema, ranges, and internal invariants of a `Card` document.
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the card document satisfies all schema, type, and invariant checks.
+        function isValidCard(data) {
+            let allowedFields = [
+                'storeId',
+                'clientId',
+                'storeName',
+                'rewardDescription',
+                'clientName',
+                'currentPoints',
+                'maxPoints',
+                'status',
+                'pointHistory',
+                'createdAt',
+                'updatedAt',
+                'claimedAt'
+            ];
+            let validStatuses = ['incomplete', 'complete', 'claimed'];
+
+            return hasRequiredFields(allowedFields)
+                && hasOnlyAllowedFields(allowedFields)
+                && isValidCompositeIdSegment(data.storeId)
+                && isValidCompositeIdSegment(data.clientId)
+                && data.storeId != data.clientId
+                && isValidString(data.storeName, 1, 100)
+                && isValidString(data.rewardDescription, 0, 300)
+                && isValidString(data.clientName, 1, 100)
+                && isValidIntRange(data.maxPoints, 1, 100)
+                && isValidIntRange(data.currentPoints, 0, data.maxPoints)
+                && data.status in validStatuses
+                && data.pointHistory is list
+                && data.pointHistory.size() == data.currentPoints
+                && data.pointHistory.size() <= data.maxPoints
+                && (data.pointHistory.size() == 0
+                    || data.pointHistory[data.pointHistory.size() - 1] is timestamp)
+                && data.createdAt is timestamp
+                && data.updatedAt is timestamp
+                && data.updatedAt >= data.createdAt
+                && ((data.status == 'claimed' && data.claimedAt is timestamp)
+                    || (data.status != 'claimed' && data.claimedAt == null));
+        }
+
+        // Validates initial state constraints when a store creates a new `Card` document.
+        // Enforces at most 1 non-claimed card per `(storeId, clientId)` by requiring that no lock
+        // currently exists in `activeCards/{storeId}_{clientId}` and that the lock is created
+        // atomically in the same batch pointing to `cardId`.
+        // @param cardId - Document ID of the card being created.
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the new card and its atomic lock satisfy all creation invariants.
+        function isValidCardCreate(cardId, data) {
+            let expectedStatus = data.currentPoints == data.maxPoints
+                ? 'complete'
+                : 'incomplete';
+
+            return isValidCard(data)
+                && data.storeId == request.auth.uid
+                && clientExists(data.clientId)
+                && data.currentPoints <= 1
+                && data.status == expectedStatus
+                && data.claimedAt == null
+                && isReasonableTimestamp(data.createdAt)
+                && isReasonableTimestamp(data.updatedAt)
+                && (data.pointHistory.size() == 0
+                    || isReasonableTimestamp(data.pointHistory[0]))
+                && !activeCardLockExists(data.storeId, data.clientId)
+                && activeCardLockExistsAfter(data.storeId, data.clientId)
+                && getActiveCardLockAfter(data.storeId, data.clientId).data.cardId == cardId;
+        }
+
+        // Validates an atomic `+1` stamp operation (`Card.addPoint()`) on an `'incomplete'` card.
+        // Ensures `pointHistory` is strictly append-only via `concat`.
+        // @param next - Incoming `request.resource.data` map.
+        // @param prev - Existing `resource.data` map.
+        // @returns `true` if the update represents a valid single-point increment.
+        function isValidCardAddPoint(next, prev) {
+            let expectedStatus = next.currentPoints == prev.maxPoints
+                ? 'complete'
+                : 'incomplete';
+
+            return prev.status == 'incomplete'
+                && next.currentPoints == prev.currentPoints + 1
+                && next.status == expectedStatus
+                && next.claimedAt == null
+                && next.pointHistory.size() == prev.pointHistory.size() + 1
+                && isReasonableTimestamp(next.pointHistory[next.pointHistory.size() - 1])
+                && next.pointHistory == prev.pointHistory.concat([next.pointHistory[next.pointHistory.size() - 1]])
+                && next.updatedAt >= prev.updatedAt
+                && isReasonableTimestamp(next.updatedAt)
+                && areImmutableFieldsUnchanged([
+                    'storeId',
+                    'clientId',
+                    'storeName',
+                    'rewardDescription',
+                    'clientName',
+                    'maxPoints',
+                    'createdAt'
+                ]);
+        }
+
+        // Validates a reward claim transition (`Card.claim()`) from `'complete'` to `'claimed'`.
+        // Requires the corresponding `activeCards/{storeId}_{clientId}` lock to be deleted
+        // atomically in the same batch so the store can issue a new card in the future.
+        // @param next - Incoming `request.resource.data` map.
+        // @param prev - Existing `resource.data` map.
+        // @returns `true` if the update cleanly transitions a completed card to `'claimed'` and releases the lock.
+        function isValidCardClaim(next, prev) {
+            return prev.status == 'complete'
+                && next.status == 'claimed'
+                && next.currentPoints == prev.currentPoints
+                && next.pointHistory == prev.pointHistory
+                && isReasonableTimestamp(next.claimedAt)
+                && next.updatedAt >= prev.updatedAt
+                && isReasonableTimestamp(next.updatedAt)
+                && !activeCardLockExistsAfter(prev.storeId, prev.clientId)
+                && areImmutableFieldsUnchanged([
+                    'storeId',
+                    'clientId',
+                    'storeName',
+                    'rewardDescription',
+                    'clientName',
+                    'maxPoints',
+                    'createdAt'
+                ]);
+        }
+
+        // Validates a metadata-only update (e.g., syncing `storeName` or `rewardDescription`)
+        // on an active (non-claimed) card without altering points, history, or lifecycle state.
+        // @param next - Incoming `request.resource.data` map.
+        // @param prev - Existing `resource.data` map.
+        // @returns `true` if only denormalized store display fields and `updatedAt` change.
+        function isValidCardMetadataSync(next, prev) {
+            return prev.status != 'claimed'
+                && next.updatedAt >= prev.updatedAt
+                && isReasonableTimestamp(next.updatedAt)
+                && areImmutableFieldsUnchanged([
+                    'storeId',
+                    'clientId',
+                    'clientName',
+                    'currentPoints',
+                    'maxPoints',
+                    'status',
+                    'pointHistory',
+                    'createdAt',
+                    'claimedAt'
+                ]);
+        }
+
+        // Validates all permitted update paths for an existing `Card` document.
+        // @param next - Incoming `request.resource.data` map.
+        // @param prev - Existing `resource.data` map.
+        // @returns `true` if the card schema is valid and matches a legal state transition.
+        function isValidCardUpdate(next, prev) {
+            return isValidCard(next)
+                && areImmutableFieldsUnchanged(['storeId', 'clientId', 'maxPoints', 'createdAt'])
+                && (isValidCardAddPoint(next, prev)
+                    || isValidCardClaim(next, prev)
+                    || isValidCardMetadataSync(next, prev));
+        }
+
+        // Validates the schema and atomic pairing of an `activeCards/{lockId}` document on create.
+        // Ensures the lock key matches `{storeId}_{clientId}` and points to a newly created,
+        // non-claimed card belonging to the same store and client in the same batch.
+        // @param lockId - Document ID of the lock (`{storeId}_{clientId}`).
+        // @param data - Incoming `request.resource.data` map.
+        // @returns `true` if the lock document is valid and atomically paired with a new active card.
+        function isValidActiveCardLockCreate(lockId, data) {
+            let allowedFields = ['cardId', 'storeId', 'clientId'];
+
+            return hasRequiredFields(allowedFields)
+                && hasOnlyAllowedFields(allowedFields)
+                && isValidString(data.cardId, 1, 128)
+                && isValidCompositeIdSegment(data.storeId)
+                && isValidCompositeIdSegment(data.clientId)
+                && data.storeId != data.clientId
+                && data.storeId == request.auth.uid
+                && lockId == data.storeId + '_' + data.clientId
+                && clientExists(data.clientId)
+                && !cardExists(data.cardId)
+                && cardExistsAfter(data.cardId)
+                && getCardAfter(data.cardId).data.storeId == data.storeId
+                && getCardAfter(data.cardId).data.clientId == data.clientId
+                && getCardAfter(data.cardId).data.status != 'claimed';
+        }
+
+        // Validates that an `activeCards/{lockId}` document can only be deleted by the owning store
+        // in the same atomic batch that transitions its linked card to `'claimed'`.
+        // @param prev - Existing `resource.data` map of the lock being deleted.
+        // @returns `true` if the linked card exists after the batch with `status == 'claimed'`.
+        function isValidActiveCardLockDelete(prev) {
+            return prev.storeId == request.auth.uid
+                && cardExistsAfter(prev.cardId)
+                && getCardAfter(prev.cardId).data.storeId == prev.storeId
+                && getCardAfter(prev.cardId).data.clientId == prev.clientId
+                && getCardAfter(prev.cardId).data.status == 'claimed';
+        }
+
+        // ===============================================================
+        // Collection Rules
+        // ===============================================================
+
+        // `clients/{clientId}`
+        // - Contains client PII (`email`), so read access is strictly scoped to the owning client.
+        // - Stores are explicitly blocked via `!hasStoreProfile()`.
+        // - Allows the owning client's initial `getDoc` + `setDoc` bootstrap flow (`getCliente`).
+        match /clients/{clientId} {
+            allow read: if isOwner(clientId) && !hasStoreProfile();
+
+            allow create: if isOwner(clientId)
+                && !hasStoreProfile()
+                && isValidClient(request.resource.data)
+                && isReasonableTimestamp(request.resource.data.createdAt);
+
+            allow update: if isOwner(clientId)
+                && !hasStoreProfile()
+                && isValidClient(request.resource.data)
+                && areImmutableFieldsUnchanged(['createdAt']);
+
+            allow delete: if false;
+        }
+
+        // `stores/{storeId}`
+        // - Only the owning store can read, query (by its own `storeId`), create, or update its document.
+        // - Clients are explicitly blocked via `!hasClientProfile()`.
+        // - Allows the owning store's initial `getDoc` + `setDoc` bootstrap flow (`getStore`).
+        match /stores/{storeId} {
+            allow read: if isOwner(storeId) && !hasClientProfile();
+
+            allow create: if isOwner(storeId)
+                && !hasClientProfile()
+                && isValidStore(request.resource.data)
+                && isReasonableTimestamp(request.resource.data.createdAt);
+
+            allow update: if isOwner(storeId)
+                && !hasClientProfile()
+                && isValidStore(request.resource.data)
+                && areImmutableFieldsUnchanged(['createdAt']);
+
+            allow delete: if false;
+        }
+
+        // `cards/{cardId}`
+        // - Clients may only read/query cards where `clientId == request.auth.uid`.
+        // - Stores may only read/query cards where `storeId == request.auth.uid`.
+        // - Only the owning store may create a card (in a batch with `activeCards/{storeId}_{clientId}`)
+        //   when no non-claimed card lock exists for `(storeId, clientId)`.
+        // - Only the owning store may update a card (atomic `+1` stamp, `claim` releasing the lock,
+        //   or metadata-only sync on active cards).
+        // - Deletion is disabled to preserve loyalty history integrity.
+        match /cards/{cardId} {
+            allow read: if (isClient() && resource.data.clientId == request.auth.uid)
+                || (isStore() && resource.data.storeId == request.auth.uid);
+
+            allow create: if isStore()
+                && isValidCardCreate(cardId, request.resource.data);
+
+            allow update: if isStore()
+                && resource.data.storeId == request.auth.uid
+                && isValidCardUpdate(request.resource.data, resource.data);
+
+            allow delete: if false;
+        }
+
+        // `activeCards/{lockId}` where `lockId == {storeId}_{clientId}`
+        // - Enforces at most 1 non-claimed card per `(storeId, clientId)` pair.
+        // - `get` validates the composite `lockId` so stores/clients can safely check for
+        //   a non-existent lock via `getDoc` without hitting `PERMISSION_DENIED`.
+        // - `list` scopes queries to the requester's own `storeId` or `clientId`.
+        // - Immutable once created: only created atomically with a new `cards/{cardId}` doc
+        //   and deleted atomically when that card transitions to `'claimed'`.
+        match /activeCards/{lockId} {
+            allow get: if (isStore()
+                    && lockId.split('_').size() == 2
+                    && lockId.split('_')[0] == request.auth.uid)
+                || (isClient()
+                    && lockId.split('_').size() == 2
+                    && lockId.split('_')[1] == request.auth.uid);
+
+            allow list: if (isStore() && resource.data.storeId == request.auth.uid)
+                || (isClient() && resource.data.clientId == request.auth.uid);
+
+            allow create: if isStore()
+                && isValidActiveCardLockCreate(lockId, request.resource.data);
+
+            allow update: if false;
+
+            allow delete: if isStore()
+                && isValidActiveCardLockDelete(resource.data);
+        }
+
+        // Default deny catch-all for any undefined collections or subcollections.
+        match /{document=**} {
+            allow read, write: if false;
+        }
+    }
+}

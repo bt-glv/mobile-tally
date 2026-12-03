@@ -1,55 +1,91 @@
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, OnDestroy, OnInit, computed, inject, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import {
-  IonBackButton,
-  IonButtons,
-  IonContent,
-  IonFooter,
-  IonHeader,
-  IonItem,
-  IonLabel,
-  IonList,
-  IonSearchbar,
-  IonTitle,
-  IonToolbar,
-} from '@ionic/angular';
-import { CartaoService } from '../../services/cartao.service';
-import { SessaoService } from '../../services/sessao.service';
-
-@Component({
-  selector: 'app-cartoes-ativos',
-  templateUrl: './cartoes-ativos.page.html',
-  styleUrls: ['./cartoes-ativos.page.scss'],
-  imports: [
-    RouterLink,
-    IonHeader,
-    IonToolbar,
-    IonButtons,
     IonBackButton,
-    IonTitle,
+    IonButtons,
     IonContent,
-    IonList,
+    IonFooter,
+    IonHeader,
     IonItem,
     IonLabel,
-    IonFooter,
+    IonList,
     IonSearchbar,
-  ],
+    IonTitle,
+    IonToolbar,
+} from '@ionic/angular';
+import { Card } from '../../model/Card';
+import { Firebase, QuerySync } from '../../services/firebase';
+import { VendedorService } from '../../services/vendedor.service';
+
+/**
+ * Full searchable list of active (non-claimed) loyalty cards belonging to the authenticated store.
+ */
+@Component({
+    selector: 'app-cartoes-ativos',
+    templateUrl: './cartoes-ativos.page.html',
+    styleUrls: ['./cartoes-ativos.page.scss'],
+    imports: [
+        RouterLink,
+        IonHeader,
+        IonToolbar,
+        IonButtons,
+        IonBackButton,
+        IonTitle,
+        IonContent,
+        IonList,
+        IonItem,
+        IonLabel,
+        IonFooter,
+        IonSearchbar,
+    ],
 })
-export class CartoesAtivosPage {
-  private readonly sessao = inject(SessaoService);
-  private readonly cartaoService = inject(CartaoService);
+export class CartoesAtivosPage implements OnInit, OnDestroy {
+    private readonly firebase = inject(Firebase);
+    private readonly vendedorService = inject(VendedorService);
 
-  readonly busca = signal('');
+    private readonly cardsSync = signal<QuerySync<Card> | null>(null);
+    private destroyed = false;
 
-  readonly cartoes = computed(() => {
-    const loja = this.sessao.loja();
-    const termo = this.busca().trim().toLowerCase();
-    const todos = loja ? this.cartaoService.daLoja(loja.id) : [];
+    /** Case-insensitive client name filter bound to the footer searchbar. */
+    readonly busca = signal('');
 
-    return termo ? todos.filter((c) => c.cliente.nome.toLowerCase().includes(termo)) : todos;
-  });
+    /** Filtered list of active (`incomplete` and `complete`) store cards. */
+    readonly cartoes = computed(() => {
+        const termo = this.busca().trim().toLowerCase();
+        const ativos = (this.cardsSync()?.data() ?? []).filter((card) => card.status !== 'claimed');
 
-  filtrar(evento: Event) {
-    this.busca.set((evento.target as HTMLIonSearchbarElement).value ?? '');
-  }
+        return termo
+            ? ativos.filter((card) => card.clientName.toLowerCase().includes(termo))
+            : ativos;
+    });
+
+    /**
+     * Subscribes to live Firestore loyalty cards for the authenticated store.
+     */
+    async ngOnInit(): Promise<void> {
+        const isLoggedIn = await this.firebase.isLoggedIn();
+        if (!isLoggedIn || this.destroyed) {
+            return;
+        }
+
+        this.cardsSync.set(this.vendedorService.observeCards());
+    }
+
+    /**
+     * Marks the page as destroyed and closes the Firestore cards listener.
+     */
+    ngOnDestroy(): void {
+        this.destroyed = true;
+        this.cardsSync()?.unsubscribe();
+        this.cardsSync.set(null);
+    }
+
+    /**
+     * Updates the search term as the user types in the searchbar.
+     *
+     * @param evento - Ionic `ionInput` event emitted by `ion-searchbar`.
+     */
+    filtrar(evento: Event): void {
+        this.busca.set((evento.target as HTMLIonSearchbarElement).value ?? '');
+    }
 }

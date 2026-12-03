@@ -1,14 +1,20 @@
-import { signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NavController, provideIonicAngular } from '@ionic/angular';
+import { Client } from '../../model/Client';
+import { Store } from '../../model/Store';
+import { ClienteService } from '../../services/cliente.service';
 import { Firebase } from '../../services/firebase';
-import { SessaoService } from '../../services/sessao.service';
+import { VendedorService } from '../../services/vendedor.service';
 import { AUTH_CHECK_TIMEOUT_MS, SPLASH_DURATION_MS, SPLASH_FADE_OUT_MS, SplashPage } from './splash.page';
 
 describe('SplashPage', () => {
     let fixture: ComponentFixture<SplashPage>;
-    let firebaseMock: { isLoggedIn: ReturnType<typeof vi.fn> };
-    let sessaoMock: { vendedor: ReturnType<typeof signal<unknown>>; entrarComGoogle: ReturnType<typeof vi.fn> };
+    let firebaseMock: {
+        isLoggedIn: ReturnType<typeof vi.fn>;
+        auth: { currentUser: { providerData: Array<{ providerId: string }> } | null };
+    };
+    let clienteServiceMock: { getClientInfo: ReturnType<typeof vi.fn> };
+    let vendedorServiceMock: { getStoreInfo: ReturnType<typeof vi.fn> };
     let navMock: { navigateRoot: ReturnType<typeof vi.fn> };
 
     beforeEach(async () => {
@@ -16,10 +22,13 @@ describe('SplashPage', () => {
 
         firebaseMock = {
             isLoggedIn: vi.fn().mockResolvedValue(false),
+            auth: { currentUser: null },
         };
-        sessaoMock = {
-            vendedor: signal(null),
-            entrarComGoogle: vi.fn(),
+        clienteServiceMock = {
+            getClientInfo: vi.fn().mockResolvedValue(null),
+        };
+        vendedorServiceMock = {
+            getStoreInfo: vi.fn().mockResolvedValue(null),
         };
         navMock = {
             navigateRoot: vi.fn().mockResolvedValue(true),
@@ -30,7 +39,8 @@ describe('SplashPage', () => {
             providers: [
                 provideIonicAngular(),
                 { provide: Firebase, useValue: firebaseMock },
-                { provide: SessaoService, useValue: sessaoMock },
+                { provide: ClienteService, useValue: clienteServiceMock },
+                { provide: VendedorService, useValue: vendedorServiceMock },
                 { provide: NavController, useValue: navMock },
             ],
         }).compileComponents();
@@ -68,27 +78,33 @@ describe('SplashPage', () => {
         expect(navMock.navigateRoot).toHaveBeenCalledWith('/login-cliente', { animated: false });
     });
 
-    it('initializes customer session and navigates to /cliente when authenticated as customer', async () => {
+    it('navigates to /cliente when authenticated with a customer profile', async () => {
         firebaseMock.isLoggedIn.mockResolvedValue(true);
-        sessaoMock.vendedor.set(null);
+        vendedorServiceMock.getStoreInfo.mockRejectedValue(new Error('permission-denied'));
+        clienteServiceMock.getClientInfo.mockResolvedValue(
+            new Client('clientUid1', 'Maria Silva', 'maria@example.com')
+        );
         createComponent();
 
         await vi.advanceTimersByTimeAsync(SPLASH_DURATION_MS);
         await vi.advanceTimersByTimeAsync(SPLASH_FADE_OUT_MS);
 
-        expect(sessaoMock.entrarComGoogle).toHaveBeenCalledTimes(1);
+        expect(clienteServiceMock.getClientInfo).toHaveBeenCalledTimes(1);
         expect(navMock.navigateRoot).toHaveBeenCalledWith('/cliente', { animated: false });
     });
 
-    it('navigates to /vendedor/cartoes without calling entrarComGoogle when authenticated as seller', async () => {
+    it('navigates to /vendedor/cartoes when authenticated with a store profile', async () => {
         firebaseMock.isLoggedIn.mockResolvedValue(true);
-        sessaoMock.vendedor.set({ id: 'V-01' });
+        vendedorServiceMock.getStoreInfo.mockResolvedValue(
+            new Store('storeUid1', 'Café Central', 10, '1 Café')
+        );
         createComponent();
 
         await vi.advanceTimersByTimeAsync(SPLASH_DURATION_MS);
         await vi.advanceTimersByTimeAsync(SPLASH_FADE_OUT_MS);
 
-        expect(sessaoMock.entrarComGoogle).not.toHaveBeenCalled();
+        expect(vendedorServiceMock.getStoreInfo).toHaveBeenCalledTimes(1);
+        expect(clienteServiceMock.getClientInfo).not.toHaveBeenCalled();
         expect(navMock.navigateRoot).toHaveBeenCalledWith('/vendedor/cartoes', { animated: false });
     });
 

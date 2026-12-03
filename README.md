@@ -2,8 +2,6 @@
 > 2026 - Fumec - Desenvolvimento Mobile: Projeto Integração
 > FRONTEND
 
-App gerenciador de cartões de fidelidade virtuais.
-
 <br>
 
 # info
@@ -16,8 +14,9 @@ App gerenciador de cartões de fidelidade virtuais.
 <br>
 
 ## Firebase
+(Como o armazenamento do Firebase é configurado)[./docs/firestore-rules.md] 
 
 <br>
 
 ## Demo
-
+[Clique Aqui](https://mobile-tally-3d3f6.firebaseapp.com/)

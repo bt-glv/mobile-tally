@@ -7,7 +7,7 @@
       </ion-button>
     </div>
 
-    <h1 class="nome-cliente">{{ cliente()?.nome }}</h1>
+    <h1 class="nome-cliente">{{ cliente()?.name }}</h1>
 
     <ion-card class="card-qr">
       <ion-card-content>
@@ -16,21 +16,46 @@
       </ion-card-content>
     </ion-card>
 
-    @for (cartao of cartoes(); track cartao.id) {
+    @for (cartao of cartoesAtivos(); track cartao.id) {
       <ion-card class="card-loja" button (click)="abrirCartao(cartao)">
         <ion-card-content>
           <div class="loja">
             <ion-thumbnail>
-              <img [src]="cartao.loja.logo" [alt]="'Logo ' + cartao.loja.nome" />
+              <img [src]="defaultStoreLogo" [alt]="'Logo ' + cartao.storeName" />
             </ion-thumbnail>
             <div class="loja-info">
-              <strong>{{ cartao.loja.nome }}</strong>
-              <span>{{ cartao.pontos }}/{{ cartao.loja.meta }}</span>
+              <strong>{{ cartao.storeName }}</strong>
+              <span>{{ cartao.currentPoints }}/{{ cartao.maxPoints }}</span>
             </div>
           </div>
-          <app-pontos-grid [pontos]="cartao.pontos" [meta]="cartao.loja.meta"></app-pontos-grid>
+          <app-pontos-grid [pontos]="cartao.currentPoints" [meta]="cartao.maxPoints"></app-pontos-grid>
         </ion-card-content>
       </ion-card>
+    } @empty {
+      <p class="estado-vazio">Você ainda não possui cartões ativos.</p>
+    }
+
+    @if (cartoesResgatados().length > 0) {
+      <h2 class="secao-titulo">Cartões resgatados</h2>
+
+      @for (cartao of cartoesResgatados(); track cartao.id) {
+        <ion-card class="card-loja card-resgatado" button (click)="abrirCartao(cartao)">
+          <ion-card-content>
+            <div class="loja">
+              <ion-thumbnail>
+                <img [src]="defaultStoreLogo" [alt]="'Logo ' + cartao.storeName" />
+              </ion-thumbnail>
+              <div class="loja-info">
+                <strong>{{ cartao.storeName }}</strong>
+                @if (cartao.rewardDescription) {
+                  <span>{{ cartao.rewardDescription }}</span>
+                }
+                <span>Resgatado</span>
+              </div>
+            </div>
+          </ion-card-content>
+        </ion-card>
+      }
     }
   </div>
 </ion-content>

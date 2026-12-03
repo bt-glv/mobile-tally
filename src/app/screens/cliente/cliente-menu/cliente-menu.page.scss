@@ -67,3 +67,27 @@ ion-card-content {
     color: var(--tally-text-muted);
   }
 }
+
+.estado-vazio {
+  margin: 24px 16px;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--tally-text-muted);
+}
+
+.secao-titulo {
+  margin: 24px 16px 8px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--tally-text-muted);
+}
+
+.card-resgatado {
+  opacity: 0.78;
+
+  .loja {
+    margin-bottom: 0;
+  }
+}
