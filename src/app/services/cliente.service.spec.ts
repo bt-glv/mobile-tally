@@ -26,7 +26,6 @@ const firestoreMocks = vi.hoisted(() => {
         getFirestore: vi.fn(),
         limit: vi.fn(),
         onSnapshot: vi.fn(),
-        orderBy: vi.fn(),
         query: vi.fn(),
         setDoc: vi.fn(),
         where: vi.fn(),
@@ -65,7 +64,6 @@ describe('ClienteService', () => {
         }));
         firestoreMocks.documentId.mockReturnValue('__name__');
         firestoreMocks.limit.mockImplementation((n: number) => ({ limit: n }));
-        firestoreMocks.orderBy.mockImplementation((field: string, dir: string) => ({ orderBy: field, dir }));
         firestoreMocks.where.mockImplementation((field: unknown, op: string, value: unknown) => ({ field, op, value }));
         firestoreMocks.query.mockImplementation((...args: unknown[]) => ({ __query: args }));
         firestoreMocks.setDoc.mockResolvedValue(undefined);
@@ -80,7 +78,7 @@ describe('ClienteService', () => {
         service = TestBed.inject(ClienteService);
     });
 
-    it('observes all client cards scoped by clientId and ordered by updatedAt desc via Firebase.syncDocument', () => {
+    it('observes all client cards scoped by clientId and sorted client-side by updatedAt desc via Firebase.syncDocument', () => {
         const fakeSync = {
             data: signal<Card[]>([]),
             queryRef: {},
@@ -93,8 +91,15 @@ describe('ClienteService', () => {
 
         expect(firestoreMocks.collection).toHaveBeenCalledWith(firebaseMock.db, 'cards');
         expect(firestoreMocks.where).toHaveBeenCalledWith('clientId', '==', 'clientUid123');
-        expect(firestoreMocks.orderBy).toHaveBeenCalledWith('updatedAt', 'desc');
         expect(firebaseMock.syncDocument).toHaveBeenCalledTimes(1);
+
+        const sortFn = firebaseMock.syncDocument.mock.calls[0][1] as (a: Card, b: Card) => number;
+        expect(typeof sortFn).toBe('function');
+
+        const older = new Card('c1', 's1', 'clientUid123', 'L1', '', 'M', 1, 3, 'incomplete', [], new Date('2026-11-01T10:00:00Z'), new Date('2026-11-02T10:00:00Z'));
+        const newer = new Card('c2', 's2', 'clientUid123', 'L2', '', 'M', 1, 3, 'incomplete', [], new Date('2026-11-01T10:00:00Z'), new Date('2026-11-05T10:00:00Z'));
+        expect([older, newer].sort(sortFn).map((c) => c.id)).toEqual(['c2', 'c1']);
+
         expect(result).toBe(fakeSync);
     });
 
@@ -147,7 +152,6 @@ describe('ClienteService', () => {
 
         expect(firebaseMock.auth.authStateReady).toHaveBeenCalledTimes(1);
         expect(firestoreMocks.where).toHaveBeenCalledWith('clientId', '==', 'clientUid123');
-        expect(firestoreMocks.orderBy).toHaveBeenCalledWith('updatedAt', 'desc');
         expect(cards.map((c) => c.id)).toEqual(['cardNew', 'cardOld']);
     });
 

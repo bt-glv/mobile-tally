@@ -6,7 +6,6 @@ import {
     getDoc,
     getDocs,
     limit,
-    orderBy,
     query,
     setDoc,
     where,
@@ -34,11 +33,11 @@ export class ClienteService {
 
     /**
      * Subscribes to real-time updates for all loyalty cards belonging to the authenticated client,
-     * including both active (`incomplete`, `complete`) and inactive (`claimed`) cards, ordered by
-     * most recently updated first.
+     * including both active (`incomplete`, `complete`) and inactive (`claimed`) cards, sorted
+     * client-side by `updatedAt` descending.
      *
-     * Uses `Firebase.syncDocument` with `where('clientId', '==', uid)` and `orderBy('updatedAt', 'desc')`
-     * to satisfy Firestore security rules and composite index configuration.
+     * Uses `Firebase.syncDocument` with `where('clientId', '==', uid)` so Firestore's built-in
+     * single-field index suffices without requiring undeployed composite indexes.
      * Call `unsubscribe()` on the returned handle when leaving the view.
      *
      * @param clientId - Optional explicit client UID; defaults to the currently authenticated Firebase user's UID.
@@ -49,7 +48,10 @@ export class ClienteService {
         const uid = this.resolveClientUid(clientId);
         const cardsQuery = this.buildClientCardsQuery(uid);
 
-        return this.firebase.syncDocument(cardsQuery);
+        return this.firebase.syncDocument(
+            cardsQuery,
+            (a, b) => b.updatedAt.getTime() - a.updatedAt.getTime()
+        );
     }
 
     /**
@@ -183,8 +185,8 @@ export class ClienteService {
     }
 
     /**
-     * Builds the `firebase.rules`-compliant Firestore query matching all cards for a given client UID,
-     * ordered by `updatedAt` descending.
+     * Builds the `firebase.rules`-compliant Firestore query matching all cards for a given client UID.
+     * Uses a single equality filter so no composite Firestore index is required.
      *
      * @param clientId - Customer Firebase Auth UID used in the `where('clientId', '==', clientId)` filter.
      * @returns Typed Firestore `Query<Card>` configured with `cardConverter`.
@@ -192,8 +194,7 @@ export class ClienteService {
     private buildClientCardsQuery(clientId: string) {
         return query(
             collection(this.firebase.db, CARDS_COLLECTION).withConverter(cardConverter),
-            where('clientId', '==', clientId),
-            orderBy('updatedAt', 'desc')
+            where('clientId', '==', clientId)
         );
     }
 

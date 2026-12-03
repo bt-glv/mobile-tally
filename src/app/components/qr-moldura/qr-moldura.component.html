@@ -12,14 +12,18 @@
     />
   </svg>
   <div class="qr-placa">
-    <qrcode
-      [qrdata]="conteudo()"
-      [width]="tamanho()"
-      [margin]="0"
-      errorCorrectionLevel="M"
-      elementType="svg"
-      colorDark="#000000"
-      colorLight="#ffffff"
-    ></qrcode>
+    @if (conteudo()) {
+      <qrcode
+        [qrdata]="conteudo()"
+        [width]="tamanho()"
+        [margin]="0"
+        errorCorrectionLevel="M"
+        elementType="svg"
+        colorDark="#000000"
+        colorLight="#ffffff"
+      ></qrcode>
+    } @else {
+      <div [style.width.px]="tamanho()" [style.height.px]="tamanho()"></div>
+    }
   </div>
 </div>
